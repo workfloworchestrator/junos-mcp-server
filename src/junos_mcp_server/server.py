@@ -1,14 +1,20 @@
+import re
 import time
+from dataclasses import dataclass
+from functools import reduce
+
 import httpx
 from jnpr.junos import Device
 from jnpr.junos.exception import ConnectError
+from lxml import etree
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
-
 _CACHE: dict = {"targets": None, "at": 0.0}
 _TTL = 60.0
+
+DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
 
 mcp = FastMCP("junos-mcp-server")
 
@@ -53,35 +59,173 @@ def settings() -> Settings:
     return Settings()
 
 
+class OutputSettings(BaseSettings):
+    """Output cap from the environment. Kept apart from Settings because it has
+    no required fields and must work without device credentials."""
+
+    max_output_bytes: int = Field(
+        default=DEFAULT_MAX_OUTPUT_BYTES, ge=0, validation_alias="JUNOS_MAX_OUTPUT_BYTES"
+    )
+
+
 _WRITE_PIPE_HEADS = {"save", "append", "tee", "load"}
+# Pipes evaluated on this server. PyEZ sends the command over the NETCONF <command>
+# RPC, where the device does not apply filter pipes, so they are applied to the text.
+_FILTER_PIPES = ("match", "except", "find", "count", "last", "no-more")
+# Pipes forwarded to the device (they change how the output is rendered, e.g. 'display set').
+_FORWARDED_PIPES = ("display",)
+SUPPORTED_PIPES = _FILTER_PIPES + _FORWARDED_PIPES
+_DEFAULT_LAST = 10
+
+# A pipe filter: (name, argument). The argument is a compiled regex (match/except/find),
+# a line count (last) or None.
+Filter = tuple[str, "re.Pattern[str] | int | None"]
+
+
+@dataclass(frozen=True)
+class ParsedCommand:
+    """A show command split into the part run on the device and the pipe filters
+    applied to its output here. `device_command` is rebuilt from validated parts
+    only; filter pipes never reach the device."""
+
+    base: str
+    display: tuple[str, ...]
+    filters: tuple[Filter, ...]
+
+    @property
+    def device_command(self) -> str:
+        return " | ".join((self.base, *self.display))
+
+
+def _split_pipes(cmd: str) -> list[str]:
+    """Split on '|' outside double quotes, so `match "a|b"` stays one segment."""
+    if cmd.count('"') % 2:
+        raise ValueError("unbalanced double quote in command")
+    return [seg.strip() for seg in re.split(r'\|(?=(?:[^"]*"[^"]*")*[^"]*$)', cmd)]
+
+
+def _regex_arg(head: str, rest: str) -> re.Pattern[str]:
+    """Junos regex argument: bare word or "quoted string". Matching is case-insensitive."""
+    quoted = len(rest) >= 2 and rest[0] == rest[-1] == '"'
+    pattern = rest[1:-1] if quoted else rest
+    if not pattern:
+        raise ValueError(f"'| {head}' needs a regular expression, e.g. '| {head} \"a|b\"'")
+    if not quoted and (" " in rest or "\t" in rest or '"' in rest):
+        raise ValueError(f"'| {head}' argument with spaces must be double-quoted: '| {head} \"{rest}\"'")
+    try:
+        return re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ValueError(f"invalid regular expression {pattern!r} in '| {head}': {exc}") from exc
+
+
+def _parse_filter(head: str, rest: str) -> Filter:
+    match head:
+        case "match" | "except" | "find":
+            return (head, _regex_arg(head, rest))
+        case "last":
+            if rest and not rest.isdigit():
+                raise ValueError(f"'| last' takes an optional line count, got {rest!r}")
+            return (head, int(rest) if rest else _DEFAULT_LAST)
+        case _:  # count, no-more
+            if rest:
+                raise ValueError(f"'| {head}' takes no argument, got {rest!r}")
+            return (head, None)
+
+
+def _check_plain(part: str, what: str) -> None:
+    if '"' in part or any(ord(ch) < 32 for ch in part):
+        raise ValueError(f"{what} must not contain quotes or control characters")
+
+
+def parse_show_command(command: str) -> ParsedCommand:
+    """Parse and validate a read-only 'show' command with optional pipes.
+
+    The first token must be 'show'. Write pipes (save/append/tee/load) are refused
+    as 'only show commands' errors; any other pipe outside SUPPORTED_PIPES is an
+    error naming the supported ones. 'display' pipes must precede the filters."""
+    cmd = command.strip()
+    base, *pipes = _split_pipes(cmd)
+    if not base.split() or base.split()[0] != "show":
+        raise ValueError("only show commands are allowed")
+    _check_plain(base, "the command part")
+    parts = [(seg.split(None, 1) + ["", ""])[:2] for seg in pipes]
+    heads = [(p[0].lower(), p[1].strip()) for p in parts]
+    if any(h in _WRITE_PIPE_HEADS for h, _ in heads):
+        raise ValueError("only show commands are allowed (no '| save' / '| append' / '| tee' / '| load')")
+    unsupported = [h or "(empty)" for h, _ in heads if h not in SUPPORTED_PIPES]
+    if unsupported:
+        raise ValueError(
+            f"unsupported pipe(s): {', '.join(unsupported)}. "
+            f"Supported pipes: {', '.join(SUPPORTED_PIPES)}"
+        )
+    display = [f"{h} {rest}".strip() for h, rest in heads if h in _FORWARDED_PIPES]
+    for seg in display:
+        _check_plain(seg, "a '| display' pipe")
+    filters = tuple(_parse_filter(h, rest) for h, rest in heads if h in _FILTER_PIPES)
+    first_filter = next((i for i, (h, _) in enumerate(heads) if h in _FILTER_PIPES), len(heads))
+    if any(h in _FORWARDED_PIPES for h, _ in heads[first_filter:]):
+        raise ValueError("'| display' must come before filter pipes such as '| match'")
+    return ParsedCommand(base=base, display=tuple(display), filters=tuple(f for f in filters if f[0] != "no-more"))
 
 
 class ShowCommand(BaseModel):
-    """A validated read-only JUNOS 'show' command. Enforces the read-only
-    invariant: first token must be 'show', and no pipe segment may invoke a
-    modifier that writes on the device (save/append/tee/load)."""
+    """A validated read-only JUNOS 'show' command (see parse_show_command). Enforces
+    the read-only invariant: first token must be 'show', and only the pipes in
+    SUPPORTED_PIPES are accepted (never save/append/tee/load)."""
 
     command: str
 
     @field_validator("command")
     @classmethod
     def _must_be_read_only_show(cls, value: str) -> str:
-        cmd = value.strip()
-        tokens = cmd.split()
-        if not tokens or tokens[0] != "show":
-            raise ValueError("only show commands are allowed")
-        pipe_heads = (seg.split()[:1] for seg in cmd.split("|")[1:] if seg.split())
-        if any(h[0].lower() in _WRITE_PIPE_HEADS for h in pipe_heads):
-            raise ValueError(
-                "only show commands are allowed (no '| save' / '| append' / '| tee' / '| load')"
-            )
-        return cmd
+        parse_show_command(value)
+        return value.strip()
 
 
 def validate_show_command(command: str) -> str:
     """Return the normalized command if read-only; raise pydantic ValidationError
-    (a ValueError subclass) whose message contains 'only show commands' otherwise."""
+    (a ValueError subclass) otherwise. Write attempts contain 'only show commands'."""
     return ShowCommand(command=command).command
+
+
+def _apply_filter(lines: list[str], flt: Filter) -> list[str]:
+    match flt:
+        case ("match", pattern):
+            return [ln for ln in lines if pattern.search(ln)]  # type: ignore[union-attr]
+        case ("except", pattern):
+            return [ln for ln in lines if not pattern.search(ln)]  # type: ignore[union-attr]
+        case ("find", pattern):
+            start = next((i for i, ln in enumerate(lines) if pattern.search(ln)), len(lines))  # type: ignore[union-attr]
+            return lines[start:]
+        case ("last", n):
+            return lines[max(len(lines) - n, 0) :]  # type: ignore[operator]
+        case ("count", _):
+            return [f"Count: {len(lines)} lines"]
+        case _:
+            return lines
+
+
+def apply_filters(text: str, filters: tuple[Filter, ...]) -> str:
+    """Apply Junos pipe filters, in order, to command output."""
+    lines = reduce(_apply_filter, filters, text.splitlines())
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+def cap_output(text: str, limit: int, raw_size: int | None = None) -> str:
+    """Truncate text to at most `limit` bytes (cut at a line boundary) and append a
+    notice with the original size. `limit` <= 0 disables the cap."""
+    data = text.encode()
+    if limit <= 0 or len(data) <= limit:
+        return text
+    cut = data[:limit].decode(errors="ignore")
+    head = cut[: cut.rfind("\n") + 1] or cut
+    raw = f" ({raw_size} bytes before pipes)" if raw_size not in (None, len(data)) else ""
+    return (
+        f"{head}\n[output truncated: showing {len(head.encode())} of {len(data)} bytes{raw}, "
+        f"{len(head.splitlines())} of {len(text.splitlines())} lines. Narrow the command "
+        "(a specific interface, neighbor or prefix) or filter it with '| match \"regex\"', "
+        "'| except \"regex\"', '| last N' or '| count'.]\n"
+    )
 
 
 def _host_only(address: str) -> str:
@@ -117,19 +261,26 @@ def fetch_targets() -> dict[str, str]:
     return targets
 
 
+class DeviceError(Exception):
+    """The command could not be run on the device; str(exc) is a readable message."""
+
+
 def run_show(fqdn: str, command: str) -> str:
+    """Run `command` (no filter pipes) on the device and return the raw text.
+    Raises DeviceError so error text is never mistaken for output and filtered away."""
     cfg = settings()
     dev = Device(host=fqdn, user=cfg.ssh_user, passwd=cfg.ssh_password, port=cfg.ssh_port)
     try:
         dev.open()
-        return dev.cli(command, warning=False)
+        out = dev.cli(command, warning=False)
     except ConnectError as exc:
-        return f"could not connect to {fqdn}: {exc}"
+        raise DeviceError(f"could not connect to {fqdn}: {exc}") from exc
     except Exception as exc:  # ponytail: PyEZ raises many subclasses; return readable text, never a traceback
-        return f"error running '{command}' on {fqdn}: {exc}"
+        raise DeviceError(f"error running '{command}' on {fqdn}: {exc}") from exc
     finally:
         if dev.connected:
             dev.close()
+    return out if isinstance(out, str) else etree.tostring(out, encoding="unicode")
 
 
 @mcp.tool()
@@ -140,13 +291,27 @@ def list_devices() -> list[str]:
 
 @mcp.tool()
 def run_show_command(device: str, command: str) -> str:
-    """Run a read-only JUNOS 'show' command on a device and return its text output."""
-    command = validate_show_command(command)
+    """Run a read-only JUNOS 'show' command on a device and return its text output.
+
+    Supported pipes, chainable: | match <regex>, | except <regex>, | find <regex>,
+    | count, | last [N], | no-more (ignored), | display <format> (e.g. display set,
+    must come first). Regexes are case-insensitive; quote them when they contain
+    spaces or '|', e.g. | match "Vendor|Part|Serial". Other pipes are rejected.
+    Output is capped (default 64 KB) and truncated with a notice: prefer narrow
+    commands (a specific interface/neighbor) and filter with | match or | count."""
+    parsed = parse_show_command(command)
     targets = fetch_targets()
     fqdn = targets.get(device)
     if fqdn is None:
         return f"unknown device '{device}'. Known devices: {', '.join(sorted(targets))}"
-    return run_show(fqdn, command)
+    try:
+        raw = run_show(fqdn, parsed.device_command)
+    except DeviceError as exc:
+        return str(exc)
+    out = apply_filters(raw, parsed.filters) if parsed.filters else raw
+    if parsed.filters and not out:
+        out = f"(no output: no lines left after applying {len(parsed.filters)} pipe filter(s))\n"
+    return cap_output(out, OutputSettings().max_output_bytes, raw_size=len(raw.encode()))
 
 
 def main() -> None:

@@ -4,16 +4,21 @@ Read-only JUNOS troubleshooting MCP server.
 
 ## Invariant (do not break)
 Read-only only. NEVER add a configuration/write tool. Every device command goes
-through `validate_show_command()`, which allows only `show` commands and blocks
-`| save` / `| append` / `| tee` / `| load`.
+through `parse_show_command()` (also behind `validate_show_command()`), which allows
+only `show` commands and an allowlist of pipes (`SUPPORTED_PIPES`); `| save` /
+`| append` / `| tee` / `| load` and any other pipe are rejected. The command sent to
+the device is rebuilt from validated parts (`ParsedCommand.device_command`): the
+`show` command plus `| display ...` only; filter pipes are applied server-side.
 
 ## Layout
 - `src/junos_mcp_server/server.py` — the whole server: `Settings`
   (pydantic-settings `BaseSettings`, env vars via `validation_alias`) +
   `settings()`, `fetch_targets()` (cached), the `ShowCommand` pydantic model +
-  `validate_show_command()`, `run_show()` (PyEZ), and FastMCP tools
+  `parse_show_command()` / `validate_show_command()`, `apply_filters()` (match, except,
+  find, count, last), `cap_output()` (`JUNOS_MAX_OUTPUT_BYTES`, default 64 KB),
+  `run_show()` (PyEZ; raises `DeviceError`), and FastMCP tools
   `list_devices` / `run_show_command`.
-- `tests/test_server.py` — parametrized unit tests for the command validator,
+- `tests/test_server.py` — parametrized unit tests for the command parser/validator, pipe filters, output cap,
   target parsing, and tool dispatch. (Settings is plain pydantic — not retested.)
 
 ## Targets source

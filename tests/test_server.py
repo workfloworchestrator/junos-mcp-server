@@ -1,4 +1,7 @@
+import re
+
 import pytest
+
 from junos_mcp_server import server
 
 
@@ -10,6 +13,8 @@ from junos_mcp_server import server
         "show route table inet.0",
         "show interfaces | match ge-0/0/0",
         "show configuration | display set",  # display is read-only
+        'show interfaces diagnostics optics et-1/0/0 | match "Vendor|Part|Serial"',
+        "show route | except inactive | count | no-more",
     ],
 )
 def test_validate_accepts_show(command):
@@ -30,11 +35,116 @@ def test_validate_accepts_show(command):
         "show interfaces | append /var/tmp/x",
         "show interfaces | tee /var/tmp/x",
         "show foo | SAVE x",
+        'show foo | match "a|b" | save x',
+        "show foo | match x | Tee /var/tmp/x",
     ],
 )
 def test_validate_rejects_non_show(command):
     with pytest.raises(ValueError, match="only show commands"):
         server.validate_show_command(command)
+
+
+@pytest.mark.parametrize(
+    "command,fragment",
+    [
+        ("show foo | resolve", "unsupported pipe(s): resolve"),
+        ("show foo | hold", "unsupported pipe(s): hold"),
+        ("show foo | match x | trim 2", "unsupported pipe(s): trim"),
+        ("show foo |", "unsupported pipe(s): (empty)"),
+        ("show foo | mat x", "Supported pipes: match, except, find, count, last, no-more, display"),
+        ("show foo | match", "needs a regular expression"),
+        ("show foo | match a b", "must be double-quoted"),
+        ("show foo | match (", "invalid regular expression"),
+        ("show foo | count 3", "takes no argument"),
+        ("show foo | last x", "optional line count"),
+        ('show foo | match "a', "unbalanced double quote"),
+        ('show "foo|bar"', "must not contain quotes"),
+        ("show foo\nrequest system reboot", "must not contain quotes or control"),
+        ("show foo | match x | display set", "must come before filter"),
+    ],
+)
+def test_parse_rejects_bad_pipes(command, fragment):
+    with pytest.raises(ValueError, match=re.escape(fragment)):
+        server.parse_show_command(command)
+
+
+@pytest.mark.parametrize(
+    "command,device_command,filter_names",
+    [
+        ("show version", "show version", []),
+        ("show route | no-more", "show route", []),
+        ('show route | match "a|b" | except c | last 5', "show route", ["match", "except", "last"]),
+        ("show config | display set | match x", "show config | display set", ["match"]),
+        ("show a | display xml | count", "show a | display xml", ["count"]),
+        ("show a | MATCH x", "show a", ["match"]),
+    ],
+)
+def test_parse_splits_device_part_from_filters(command, device_command, filter_names):
+    parsed = server.parse_show_command(command)
+    assert parsed.device_command == device_command
+    assert [name for name, _ in parsed.filters] == filter_names
+
+
+def test_parse_keeps_quoted_pipe_in_regex():
+    (name, pattern), = server.parse_show_command('show a | match "x|y"').filters
+    assert name == "match" and pattern.pattern == "x|y"
+
+
+SAMPLE = "Vendor name : ACME\nPart number : P-1\nserial number : S9\nlaser bias : 3\nvendor rev : B\n"
+
+
+@pytest.mark.parametrize(
+    "pipes,expected",
+    [
+        ('| match "Vendor|Part|Serial"', "Vendor name : ACME\nPart number : P-1\nserial number : S9\nvendor rev : B\n"),
+        ("| match nomatch", ""),
+        ('| except "vendor|laser"', "Part number : P-1\nserial number : S9\n"),
+        ("| find part", "Part number : P-1\nserial number : S9\nlaser bias : 3\nvendor rev : B\n"),
+        ("| find nomatch", ""),
+        ("| count", "Count: 5 lines\n"),
+        ("| match vendor | count", "Count: 2 lines\n"),
+        ("| last 2", "laser bias : 3\nvendor rev : B\n"),
+        ("| last", SAMPLE),
+        ("| last 0", ""),
+        ("| last 99", SAMPLE),
+        ("| no-more", SAMPLE),
+        ('| match "vendor|laser" | except rev | last 1', "laser bias : 3\n"),
+    ],
+)
+def test_apply_filters(pipes, expected):
+    parsed = server.parse_show_command(f"show x {pipes}")
+    assert server.apply_filters(SAMPLE, parsed.filters) == expected
+
+
+@pytest.mark.parametrize(
+    "text,limit,raw_size,kept,notice",
+    [
+        ("a\nb\nc\n", 100, None, "a\nb\nc\n", None),
+        ("a\nb\nc\n", 0, None, "a\nb\nc\n", None),  # 0 disables the cap
+        ("aaaa\nbbbb\ncccc\n", 10, None, "aaaa\nbbbb\n", "showing 10 of 15 bytes, 2 of 3 lines"),
+        ("aaaa\nbbbb\ncccc\n", 12, 99, "aaaa\nbbbb\n", "(99 bytes before pipes)"),
+        ("x" * 50, 10, None, "x" * 10, "showing 10 of 50 bytes"),  # no newline: hard cut
+        ("\u00e9" * 10, 5, None, "\u00e9\u00e9", "of 20 bytes"),  # multi-byte safe
+    ],
+)
+def test_cap_output(text, limit, raw_size, kept, notice):
+    out = server.cap_output(text, limit, raw_size)
+    if notice is None:
+        assert out == text
+    else:
+        assert out.startswith(kept) and notice in out and "| match" in out and "Narrow the command" in out
+        assert "output truncated" in out
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [(None, 65536), ("1024", 1024), ("0", 0)],
+)
+def test_output_settings(monkeypatch, env, expected):
+    monkeypatch.delenv("JUNOS_MAX_OUTPUT_BYTES", raising=False)
+    if env is not None:
+        monkeypatch.setenv("JUNOS_MAX_OUTPUT_BYTES", env)
+    assert server.OutputSettings().max_output_bytes == expected
 
 
 @pytest.mark.parametrize(
@@ -89,6 +199,65 @@ def test_run_show_command_dispatches(monkeypatch):
     monkeypatch.setattr(server, "run_show", lambda fqdn, cmd: f"OUT {fqdn} {cmd}")
     out = server.run_show_command("r1", "  show version ")
     assert out == "OUT r1.surf.net show version"
+
+
+@pytest.fixture
+def fake_device(monkeypatch):
+    """Patch the device so run_show_command returns `output`; records the command sent."""
+    sent = []
+
+    def install(output):
+        monkeypatch.setattr(server, "fetch_targets", lambda: {"r1": "r1.surf.net"})
+        monkeypatch.setattr(server, "run_show", lambda fqdn, cmd: sent.append(cmd) or output)
+        return sent
+
+    return install
+
+
+def test_run_show_command_filters_server_side(fake_device):
+    sent = fake_device(SAMPLE)
+    out = server.run_show_command("r1", 'show interfaces diagnostics optics x | match "vendor|part"')
+    assert sent == ["show interfaces diagnostics optics x"]  # filter pipes never reach the device
+    assert out == "Vendor name : ACME\nPart number : P-1\nvendor rev : B\n"
+
+
+def test_run_show_command_forwards_display_pipe(fake_device):
+    sent = fake_device(SAMPLE)
+    server.run_show_command("r1", "show configuration | display set | match x")
+    assert sent == ["show configuration | display set"]
+
+
+def test_run_show_command_no_match_says_so(fake_device):
+    fake_device(SAMPLE)
+    assert "no lines left" in server.run_show_command("r1", "show x | match zzz")
+
+
+def test_run_show_command_caps_output(fake_device, monkeypatch):
+    monkeypatch.setenv("JUNOS_MAX_OUTPUT_BYTES", "100")
+    fake_device("line of text\n" * 1000)
+    out = server.run_show_command("r1", "show route")
+    assert len(out) < 600 and "output truncated: showing" in out and "of 13000 bytes" in out
+
+
+def test_run_show_command_cap_applies_after_filters(fake_device, monkeypatch):
+    monkeypatch.setenv("JUNOS_MAX_OUTPUT_BYTES", "100")
+    fake_device("keep\n" + "drop\n" * 1000)
+    assert server.run_show_command("r1", "show route | match keep") == "keep\n"
+
+
+def test_run_show_command_device_error_not_filtered(monkeypatch):
+    def boom(fqdn, cmd):
+        raise server.DeviceError("could not connect to r1.surf.net: timeout")
+
+    monkeypatch.setattr(server, "fetch_targets", lambda: {"r1": "r1.surf.net"})
+    monkeypatch.setattr(server, "run_show", boom)
+    assert "could not connect" in server.run_show_command("r1", "show x | match nothing")
+
+
+def test_run_show_command_unsupported_pipe(monkeypatch):
+    monkeypatch.setattr(server, "fetch_targets", lambda: {"r1": "r1.surf.net"})
+    with pytest.raises(ValueError, match="Supported pipes"):
+        server.run_show_command("r1", "show x | resolve")
 
 
 def test_run_show_command_rejects_non_show(monkeypatch):
