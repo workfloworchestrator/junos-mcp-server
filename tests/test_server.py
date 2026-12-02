@@ -337,3 +337,44 @@ def test_run_show_command_rejects_non_show(monkeypatch):
 def test_list_devices(monkeypatch):
     monkeypatch.setattr(server, "fetch_targets", lambda: {"b": "b.net", "a": "a.net"})
     assert server.list_devices() == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        pytest.param({}, "stdio", id="default-stdio"),
+        pytest.param({"JUNOS_MCP_TRANSPORT": "stdio"}, "stdio", id="explicit-stdio"),
+        pytest.param({"JUNOS_MCP_TRANSPORT": "streamable-http"}, "streamable-http", id="streamable-http"),
+    ],
+)
+def test_main_passes_transport_from_env(monkeypatch, env, expected):
+    monkeypatch.delenv("JUNOS_MCP_TRANSPORT", raising=False)
+    [monkeypatch.setenv(name, value) for name, value in env.items()]
+    calls = []
+    monkeypatch.setattr(server.mcp, "run", lambda **kwargs: calls.append(kwargs))
+    server.main()
+    assert calls == [{"transport": expected}]
+
+
+@pytest.mark.parametrize(
+    "env,expected",
+    [
+        pytest.param({}, ("127.0.0.1", 8000, "/mcp", False, False), id="defaults"),
+        pytest.param(
+            {"FASTMCP_HOST": "0.0.0.0", "FASTMCP_PORT": "9000", "FASTMCP_STATELESS_HTTP": "true"},
+            ("0.0.0.0", 9000, "/mcp", True, False),
+            id="container-stateless",
+        ),
+        pytest.param(
+            {"FASTMCP_STREAMABLE_HTTP_PATH": "/x", "FASTMCP_JSON_RESPONSE": "1"},
+            ("127.0.0.1", 8000, "/x", False, True),
+            id="path-and-json",
+        ),
+    ],
+)
+def test_http_settings(monkeypatch, env, expected):
+    [monkeypatch.delenv(name, raising=False) for name in ("FASTMCP_HOST", "FASTMCP_PORT", "FASTMCP_STATELESS_HTTP",
+                                                           "FASTMCP_STREAMABLE_HTTP_PATH", "FASTMCP_JSON_RESPONSE")]
+    [monkeypatch.setenv(name, value) for name, value in env.items()]
+    got = server.HttpSettings()
+    assert (got.host, got.port, got.streamable_http_path, got.stateless_http, got.json_response) == expected

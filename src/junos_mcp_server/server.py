@@ -1,5 +1,6 @@
 import difflib
 import itertools
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -11,14 +12,31 @@ from jnpr.junos.exception import ConnectError
 from lxml import etree
 from mcp.server.fastmcp import FastMCP
 from pydantic import BaseModel, Field, field_validator, model_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _CACHE: dict = {"targets": None, "at": 0.0}
 _TTL = 60.0
 
 DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024
 
-mcp = FastMCP("junos-mcp-server")
+
+class HttpSettings(BaseSettings):
+    """Streamable-HTTP listener config from FASTMCP_* environment variables.
+
+    FastMCP builds its own settings from constructor arguments, and those take
+    precedence over FASTMCP_* env vars, so the env must be read here and passed
+    in explicitly. Only used when JUNOS_MCP_TRANSPORT=streamable-http."""
+
+    model_config = SettingsConfigDict(env_prefix="FASTMCP_")
+
+    host: str = "127.0.0.1"
+    port: int = 8000
+    streamable_http_path: str = "/mcp"
+    stateless_http: bool = False
+    json_response: bool = False
+
+
+mcp = FastMCP("junos-mcp-server", **HttpSettings().model_dump())
 
 
 class Settings(BaseSettings):
@@ -381,4 +399,5 @@ def run_show_command(device: str, command: str) -> str:
 
 
 def main() -> None:
-    mcp.run()
+    # stdio (default) or streamable-http; FastMCP rejects other values.
+    mcp.run(transport=os.environ.get("JUNOS_MCP_TRANSPORT", "stdio"))  # type: ignore[arg-type]
