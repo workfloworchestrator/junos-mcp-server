@@ -78,6 +78,28 @@ uvx --from . junos-mcp-server                 # from a local checkout
 uvx --from git+<repo-url> junos-mcp-server    # from git
 ```
 
+## HTTP transport
+
+By default the server speaks MCP over stdio. Set `JUNOS_MCP_TRANSPORT=streamable-http`
+to serve MCP over streamable HTTP instead (e.g. behind kmcp with `transportType: http`);
+any other value than `stdio` / `streamable-http` is rejected at startup. The HTTP
+listener is configured with these `FASTMCP_*` environment variables (read by this
+server and passed to FastMCP):
+
+| Var | Default | Purpose |
+|---|---|---|
+| `JUNOS_MCP_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
+| `FASTMCP_HOST` | `127.0.0.1` | bind address; use `0.0.0.0` in a container |
+| `FASTMCP_PORT` | `8000` | listen port |
+| `FASTMCP_STATELESS_HTTP` | `false` | `true` = no per-session state, so clients need no session affinity |
+
+The endpoint is `/mcp` (e.g. `http://localhost:8000/mcp`).
+
+```bash
+JUNOS_MCP_TRANSPORT=streamable-http FASTMCP_HOST=0.0.0.0 FASTMCP_PORT=8000 \
+  FASTMCP_STATELESS_HTTP=true uvx --from . junos-mcp-server
+```
+
 ## MCP client config (stdio)
 
 ```json
