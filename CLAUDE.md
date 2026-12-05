@@ -17,7 +17,9 @@ the device is rebuilt from validated parts (`ParsedCommand.device_command`): the
   `parse_show_command()` / `validate_show_command()`, `apply_filters()` (match, except,
   find, count, last), `cap_output()` (`JUNOS_MAX_OUTPUT_BYTES`, default 64 KB),
   `run_show()` (PyEZ; raises `DeviceError`), and FastMCP tools
-  `list_devices` / `run_show_command`.
+  `list_devices` / `run_show_command`. The tools are plain blocking functions registered through
+  `offloaded()` (worker thread, `JUNOS_MAX_CONCURRENT_COMMANDS`, default 8): FastMCP runs a sync tool on the
+  event loop, which serialised parallel calls and stalled tool listing. Never register a blocking tool directly.
 - `tests/test_server.py` — parametrized unit tests for the command parser/validator, pipe filters, output cap,
   target parsing, and tool dispatch. (Settings is plain pydantic — not retested.)
 

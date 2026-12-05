@@ -1,4 +1,7 @@
+import asyncio
 import re
+import threading
+import time
 
 import pytest
 
@@ -54,6 +57,8 @@ def test_validate_rejects_non_show(command):
         ("show foo | mat x", "Supported pipes: match, except, find, count, last, no-more, display"),
         ("show foo | match", "needs a regular expression"),
         ("show foo | match a b", "must be double-quoted"),
+        ("show foo | match -i drenthe", "takes no flags"),
+        ('show foo | match "a|b" ; show bar', "stray double quote"),
         ("show foo | match (", "invalid regular expression"),
         ("show foo | count 3", "takes no argument"),
         ("show foo | last x", "optional line count"),
@@ -378,3 +383,62 @@ def test_http_settings(monkeypatch, env, expected):
     [monkeypatch.setenv(name, value) for name, value in env.items()]
     got = server.HttpSettings()
     assert (got.host, got.port, got.streamable_http_path, got.stateless_http, got.json_response) == expected
+
+
+def _call_tool(name, arguments):
+    return asyncio.run(server.mcp.call_tool(name, arguments))
+
+
+def test_tools_are_registered_async_with_original_schema():
+    tools = {t.name: t for t in asyncio.run(server.mcp.list_tools())}
+    assert set(tools) == {"list_devices", "run_show_command"}
+    assert tools["run_show_command"].inputSchema["required"] == ["device", "command"]
+    assert "read-only JUNOS" in tools["run_show_command"].description
+
+
+def test_blocking_commands_do_not_stall_the_event_loop(monkeypatch):
+    """A slow device call must not block other requests; concurrency is capped."""
+    monkeypatch.setenv("JUNOS_MAX_CONCURRENT_COMMANDS", "2")
+    monkeypatch.setattr(server, "_SLOTS", None)
+    monkeypatch.setattr(server, "fetch_targets", lambda: {"r1": "r1.example.net"})
+    lock, running, peak = threading.Lock(), [0], [0]
+
+    def slow_run_show(fqdn, command):
+        with lock:
+            running[0] += 1
+            peak[0] = max(peak[0], running[0])
+        time.sleep(0.2)
+        with lock:
+            running[0] -= 1
+        return "ok\n"
+
+    monkeypatch.setattr(server, "run_show", slow_run_show)
+    ticks = []
+
+    async def ticker():
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.01)
+
+    async def main():
+        task = asyncio.create_task(ticker())
+        await asyncio.gather(*(server.mcp.call_tool("run_show_command", {"device": "r1", "command": "show x"}) for _ in range(6)))
+        task.cancel()
+
+    asyncio.run(main())
+    assert peak[0] == 2
+    # six 0.2 s commands, two at a time, take ~0.6 s; a blocked loop would tick only a handful of times
+    assert len(ticks) > 20
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({}, 8),
+        ({"JUNOS_MAX_CONCURRENT_COMMANDS": "3"}, 3),
+    ],
+)
+def test_concurrency_settings(monkeypatch, env, expected):
+    monkeypatch.delenv("JUNOS_MAX_CONCURRENT_COMMANDS", raising=False)
+    [monkeypatch.setenv(name, value) for name, value in env.items()]
+    assert server.ConcurrencySettings().max_concurrent == expected
