@@ -54,6 +54,7 @@ shown and original size and suggesting a narrower command or `| match`. Device e
 | `JUNOS_SSH_PASSWORD` | yes | — | device login password |
 | `JUNOS_SSH_PORT` | no | `830` | NETCONF port |
 | `JUNOS_MAX_OUTPUT_BYTES` | no | `65536` | cap on the output returned per command, in bytes (`0` = unlimited) |
+| `JUNOS_MAX_CONCURRENT_COMMANDS` | no | `8` | device commands run in parallel (each on a worker thread); further calls wait their turn |
 | `JUNOS_DEV_MODE` | no | `0` | development mode — serve `JUNOS_DEV_TARGETS` instead of querying the orchestrator |
 | `JUNOS_DEV_TARGETS` | dev² | `[]` | JSON list of node hostnames, e.g. `["r1.lab.net","r2.lab.net"]` |
 

@@ -1,4 +1,6 @@
+import asyncio
 import difflib
+import functools
 import itertools
 import os
 import re
@@ -88,6 +90,41 @@ class OutputSettings(BaseSettings):
     )
 
 
+class ConcurrencySettings(BaseSettings):
+    """How many device commands may run at once. Kept apart from Settings so it
+    works without device credentials."""
+
+    max_concurrent: int = Field(default=8, ge=1, validation_alias="JUNOS_MAX_CONCURRENT_COMMANDS")
+
+
+_SLOTS: asyncio.Semaphore | None = None
+
+
+def _slots() -> asyncio.Semaphore:
+    global _SLOTS
+    if _SLOTS is None:
+        _SLOTS = asyncio.Semaphore(ConcurrencySettings().max_concurrent)
+    return _SLOTS
+
+
+def offloaded(fn):
+    """Expose a blocking function as an async MCP tool.
+
+    FastMCP calls a plain `def` tool directly on the event loop, so a NETCONF
+    round trip of about a second stalls every other request (tool calls, tool
+    listing, the SSE stream) behind it. A client that fans out dozens of
+    commands then times out on the ones queued last. This runs the function on
+    a worker thread instead, at most `JUNOS_MAX_CONCURRENT_COMMANDS` at a time
+    so the routers see a bounded number of NETCONF sessions."""
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        async with _slots():
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+    return wrapper
+
+
 _WRITE_PIPE_HEADS = {"save", "append", "tee", "load"}
 # Pipes evaluated on this server. PyEZ sends the command over the NETCONF <command>
 # RPC, where the device does not apply filter pipes, so they are applied to the text.
@@ -130,7 +167,17 @@ def _regex_arg(head: str, rest: str) -> re.Pattern[str]:
     pattern = rest[1:-1] if quoted else rest
     if not pattern:
         raise ValueError(f"'| {head}' needs a regular expression, e.g. '| {head} \"a|b\"'")
-    if not quoted and (" " in rest or "\t" in rest or '"' in rest):
+    if not quoted and rest.startswith("-"):
+        raise ValueError(
+            f"'| {head}' takes no flags such as '{rest.split()[0]}': the regex is case-insensitive already. "
+            f"Use '| {head} \"<regex>\"'"
+        )
+    if not quoted and '"' in rest:
+        raise ValueError(
+            f"'| {head}' argument has a stray double quote: quote the whole regex once, "
+            f"'| {head} \"a|b\"', and send one command per call (no ';')"
+        )
+    if not quoted and (" " in rest or "\t" in rest):
         raise ValueError(f"'| {head}' argument with spaces must be double-quoted: '| {head} \"{rest}\"'")
     try:
         return re.compile(pattern, re.IGNORECASE)
@@ -353,7 +400,6 @@ def unknown_device_message(device: str, targets: dict[str, str]) -> str:
     )
 
 
-@mcp.tool()
 def list_devices() -> list[str]:
     """List the devices this server can reach, as lowercase FQDNs (e.g. 'aac001a-jnx-01.dcn.surf.net').
 
@@ -363,7 +409,6 @@ def list_devices() -> list[str]:
     return sorted(fetch_targets())
 
 
-@mcp.tool()
 def run_show_command(device: str, command: str) -> str:
     """Run a read-only JUNOS 'show' command on a Juniper router and return its text output.
 
@@ -396,6 +441,11 @@ def run_show_command(device: str, command: str) -> str:
     if parsed.filters and not out:
         out = f"(no output: no lines left after applying {len(parsed.filters)} pipe filter(s))\n"
     return cap_output(out, OutputSettings().max_output_bytes, raw_size=len(raw.encode()))
+
+
+# Registered after definition so the module-level names stay plain functions (callable from tests and code).
+mcp.tool()(offloaded(list_devices))
+mcp.tool()(offloaded(run_show_command))
 
 
 def main() -> None:
